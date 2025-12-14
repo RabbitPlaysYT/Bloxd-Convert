@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Minecraft → Bloxd.io Schematic Converter</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<style>
+  body{
+    margin:0;
+    font-family:system-ui,Segoe UI,Roboto,Arial;
+    background:#0b0b0b;
+    color:#fff;
+  }
+  .container{
+    max-width:900px;
+    margin:auto;
+    padding:30px;
+  }
+  h1{
+    color:#ffd74d;
+    margin-bottom:8px;
+  }
+  p{color:#ccc}
+  .card{
+    background:#121212;
+    border-radius:10px;
+    padding:20px;
+    margin-top:20px;
+    box-shadow:0 10px 30px rgba(0,0,0,.6);
+  }
+  input[type=file]{
+    width:100%;
+    padding:16px;
+    border-radius:8px;
+    border:1px dashed #333;
+    background:#1a1a1a;
+    color:#fff;
+  }
+  .status{
+    margin-top:14px;
+    font-size:14px;
+    color:#8fd1ff;
+  }
+  .footer{
+    margin-top:30px;
+    font-size:13px;
+    color:#777;
+  }
+  code { background: rgba(255,255,255,0.04); padding:2px 6px; border-radius:4px; }
+</style>
+</head>
+
+<body>
+<div class="container">
+  <h1>Minecraft → Bloxd.io Converter</h1>
+  <p>Upload <b>.schem</b> / <b>.schematic</b>. Result downloads automatically as <b>.bloxdschem</b>.</p>
+
+  <div class="card">
+    <input id="file" type="file" accept=".schem,.schematic,.litematic">
+    <div class="status" id="status">Waiting for file…</div>
+  </div>
+
+  <div class="footer">
+    Best-effort reverse-engineered format. Unknown blocks become <code>dirt</code>.
+  </div>
+</div>
+
+<!-- gzip decompressor -->
+<script src="https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js"></script>
+<!-- NBT parser -->
+<script src="https://unpkg.com/nbtify/dist/nbtify.min.js"></script>
+
+<script>
+const status = document.getElementById("status");
+
+/*
+  Small fallback map for legacy numeric block IDs (pre-1.13).
+  This is intentionally tiny — extend if you want more accurate names.
+*/
+const LEGACY_ID_MAP = {
+  0: "air",
+  1: "stone",
+  2: "grass_block",
+  3: "dirt",
+  4: "cobblestone",
+  5: "oak_planks",
+  6: "sapling",
+  17: "oak_log",
+  20: "glass",
+  35: "wool",
+  41: "gold_block",
+  42: "iron_block",
+  57: "diamond_block",
+  95: "stained_glass", // approximate
+  44: "stone_slab",
+  45: "brick_block"
+  // add more if needed
+};
+
+document.getElementById("file").addEventListener("change", async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  status.textContent = "Reading file…";
+
+  const arrayBuffer = await file.arrayBuffer();
+  let rawUint8;
+
+  // try decompressing with pako (if gzipped)
+  try {
+    rawUint8 = pako.ungzip(new Uint8Array(arrayBuffer));
+  } catch (err) {
+    // not gzipped — use raw bytes
+    rawUint8 = new Uint8Array(arrayBuffer);
+  }
+
+  // parse NBT
+  let nbt;
+  try {
+    // nbtify.parse accepts ArrayBuffer or Uint8Array
+    nbt = await nbtify.parse(rawUint8);
+  } catch (err) {
+    console.error("nbt parse error:", err);
+    status.textContent = "Failed to parse NBT data (unsupported file).";
+    return;
+  }
+
+  // nbtify returns {name:..., value: {...}} for root
+  const root = nbt?.value ?? nbt;
+
+  status.textContent = "Detected NBT. Extracting blocks…";
+
+  let blocks;
+  try {
+    blocks = extractBlocks(root);
+  } catch (err) {
+    console.error(err);
+    status.textContent = "Error extracting blocks: " + (err && err.message ? err.message : err);
+    return;
+  }
+
+  status.textContent = `Blocks parsed: ${blocks.length}. Building .bloxdschem…`;
+
+  const bloxd = makeBloxdSchem(blocks, root);
+
+  const outName = file.name.replace(/\.(schem|schematic|litematic)$/i, "") + ".bloxdschem";
+
+  downloadFile(JSON.stringify(bloxd, null, 2), outName);
+
+  status.textContent = "Done — download started.";
+});
+
+/* ======= EXTRACT BLOCKS (legacy + palette-aware) ======= */
+function extractBlocks(root) {
+  // Try modern palette style first
+  if (root.Palette) {
+    try {
+      return extractFromPalette(root);
+    } catch (err) {
+      console.warn("Palette extraction failed, falling back to legacy extraction:", err);
+      // fallback to legacy
+    }
+  }
+
+  // Legacy schematic (.schematic) uses Blocks (byte[]), Data (byte[]), optional AddBlocks (nibbles)
+  if (root.Blocks && root.Data && ("Width" in root || "width" in root)) {
+    return extractFromLegacy(root);
+  }
+
+  // Other possibilities: older 'blocks' naming or different NBT structures.
+  // Try some tolerant names:
+  if (root.blocks && root.blocks.value && root.palette) {
+    // this is a long-shot attempt for slightly different naming conventions
+    return extractFromPalette(root);
+  }
+
+  throw new Error("NBT structure not recognized (no Palette or Blocks/Data fields).");
+}
+
+/* ===== Palette-style extraction (modern .schem-like) ===== */
+function extractFromPalette(root) {
+  // Palette is a compound mapping blockstate-string -> integer
+  const paletteCompound = root.Palette?.value ?? root.palette?.value;
+  if (!paletteCompound) throw new Error("No Palette compound found.");
+
+  // Build id -> name map (palette values may be numbers or tag objects)
+  const idToName = {};
+  for (const key of Object.keys(paletteCompound)) {
+    // paletteCompound[key] could be { value: 123 } or a plain number
+    const v = paletteCompound[key];
+    const idx = (v && typeof v.value !== "undefined") ? v.value : v;
+    idToName[idx] = key;
+  }
+
+  // Block indices array — different schematics use different tags:
+  // prefer BlockData (an int[] or byte[] of palette indices)
+  const blockDataTag = root.BlockData ?? root.blockData ?? root.BlocksData ?? root.BlockStates ?? root.blockStates;
+  if (!blockDataTag) {
+    // Some modern schematics pack indices into a long/bitset (BlockStates). We don't implement full bit-unpack here.
+    throw new Error("Palette found but no BlockData (indexed block array) present. Packed BlockStates unsupported in this build.");
+  }
+
+  // Get numeric array of indices
+  let indices = blockDataTag.value ?? blockDataTag; // could be plain array or typed array
+  // Ensure it's a normal array of numbers
+  indices = Array.from(indices);
+
+  // Determine dimensions if present
+  const width  = (root.Width?.value ?? root.width?.value ?? root.sizeX?.value ?? root.sizeX) || 16;
+  const height = (root.Height?.value ?? root.height?.value ?? root.sizeY?.value ?? root.sizeY) || 256;
+  const length = (root.Length?.value ?? root.length?.value ?? root.sizeZ?.value ?? root.sizeZ) || 16;
+
+  // indices length should equal width*height*length — but some formats vary. We'll iterate indices length.
+  const out = [];
+  for (let i = 0; i < indices.length; i++) {
+    const paletteIndex = indices[i];
+    if (paletteIndex === null || typeof paletteIndex === "undefined") continue;
+
+    const name = idToName[paletteIndex] || "minecraft:air"; // if missing, treat as air
+    // Map to bloxd name (we keep name as-is for modern entries)
+    const bloxdName = mapBlock(name);
+
+    // decode coordinates:
+    // Many modern schematics store indices in X fastest, Z next, Y slowest:
+    // index = (y * length + z) * width + x
+    const widthLen = width * length;
+    const x = i % width;
+    const temp = Math.floor(i / width);
+    const y = Math.floor(temp / length);
+    const z = temp % length;
+
+    // skip air
+    if (bloxdName === "air") continue;
+
+    out.push({ name: bloxdName, x, y, z });
+  }
+
+  return out;
+}
+
+/* ===== Legacy .schematic extraction (Blocks + Data + AddBlocks) ===== */
+function extractFromLegacy(root) {
+  // Width, Height, Length are SHORT/INT tags in old schematics
+  const width  = Number(root.Width?.value ?? root.width?.value ?? root.sizeX?.value ?? root.sizeX ?? 16);
+  const height = Number(root.Height?.value ?? root.height?.value ?? root.sizeY?.value ?? root.sizeY ?? 256);
+  const length = Number(root.Length?.value ?? root.length?.value ?? root.sizeZ?.value ?? root.sizeZ ?? 16);
+
+  // Blocks and Data are byte arrays
+  let blocksArr = root.Blocks?.value ?? root.blocks?.value ?? root.Blocks ?? root.blocks;
+  let dataArr   = root.Data?.value   ?? root.data?.value   ?? root.Data   ?? root.data;
+  const addArr  = root.AddBlocks?.value ?? root.AddBlocks ?? null;
+
+  if (!blocksArr || !dataArr) throw new Error("Legacy schematic missing Blocks/Data arrays.");
+
+  // Convert typed arrays or buffers to normal Uint8Array view if necessary
+  blocksArr = normalizeArray(blocksArr);
+  dataArr   = normalizeArray(dataArr);
+
+  // If AddBlocks present, it's an array of bytes where each byte contains two 4-bit high-nibbles.
+  let highBits = null;
+  if (addArr) {
+    const tmp = normalizeArray(addArr);
+    highBits = tmp; // use for nibble extraction
+  }
+
+  const out = [];
+  const total = blocksArr.length;
+  // index -> (x,y,z) mapping for legacy schematic:
+  // index = (y * length + z) * width + x
+  for (let i = 0; i < total; i++) {
+    // compute full ID (12-bit) using AddBlocks if present
+    let base = blocksArr[i] & 0xFF;
+    if (highBits) {
+      const ai = Math.floor(i / 2);
+      const byte = highBits[ai] ?? 0;
+      // convention: even index -> low nibble, odd -> high nibble
+      const nibble = (i % 2 === 0) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
+      base = base + (nibble << 8);
+    }
+    const meta = dataArr[i] & 0x0F;
+
+    // treat 0 as air (skip)
+    if (base === 0) continue;
+
+    // Simple mapping numeric ID -> block name (best-effort). If unknown, fallback to "dirt"
+    const mcName = LEGACY_ID_MAP[base] ? ("minecraft:" + LEGACY_ID_MAP[base]) : null;
+    const bloxdName = mcName ? mapBlock(mcName) : "dirt";
+
+    // coords:
+    const x = i % width;
+    const tmp = Math.floor(i / width);
+    const y = Math.floor(tmp / length);
+    const z = tmp % length;
+
+    out.push({
+      name: bloxdName,
+      x, y, z,
+      // keep original numeric id & meta for debugging if helpful
+      _legacyId: base,
+      _legacyMeta: meta
+    });
+  }
+
+  return out;
+}
+
+/* ===== Normalize various array types into plain Uint8Array or number[] ===== */
+function normalizeArray(arr) {
+  // If arr.value exists (nbtify wraps typed arrays), use it
+  if (arr && arr.value) arr = arr.value;
+  if (arr instanceof Uint8Array) return arr;
+  if (ArrayBuffer.isView(arr)) return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+  // if it's an array of numbers
+  if (Array.isArray(arr)) return Uint8Array.from(arr.map(n => n & 0xFF));
+  // else try to coerce via Uint8Array
+  try {
+    return new Uint8Array(arr);
+  } catch (e) {
+    // final fallback: convert element-by-element
+    const tmp = [];
+    for (let i = 0; i < arr.length; i++) tmp.push(Number(arr[i]) & 0xFF);
+    return Uint8Array.from(tmp);
+  }
+}
+
+/* ===== Map Minecraft block name -> Bloxd name (simple whitelist mapping) ===== */
+function mapBlock(mc) {
+  if (!mc) return "dirt";
+  mc = mc.toString().toLowerCase();
+
+  // direct mappings
+  const mapping = {
+    "minecraft:stone": "stone",
+    "minecraft:dirt": "dirt",
+    "minecraft:grass_block": "grass",
+    "minecraft:grass": "grass",
+    "minecraft:oak_planks": "wood",
+    "minecraft:planks": "wood",
+    "minecraft:oak_log": "log",
+    "minecraft:log": "log",
+    "minecraft:glass": "glass",
+    "minecraft:cobblestone": "cobble",
+    "minecraft:air": "air",
+    "minecraft:stone_slab": "stone_slab",
+    "minecraft:oak_slab": "wood_slab"
+    // add more mappings if you want better fidelity
+  };
+
+  // If string contains a block name with properties (eg "minecraft:stone[...]" ), strip properties:
+  const base = mc.split("[")[0];
+
+  return mapping[base] || (base.startsWith("minecraft:") ? base.replace("minecraft:", "") : "dirt");
+}
+
+/* ===== Make the bloxdschem JSON (simple reverse-engineered shape) ===== */
+function makeBloxdSchem(blocks, root = {}) {
+  // If size info exists in root, propagate it
+  const size = {
+    x: (root.Width?.value ?? root.sizeX?.value ?? root.sizeX) || 16,
+    y: (root.Height?.value ?? root.sizeY?.value ?? root.sizeY) || 256,
+    z: (root.Length?.value ?? root.sizeZ?.value ?? root.sizeZ) || 16
+  };
+
+  return {
+    format: "bloxdschem",
+    version: 1,
+    size,
+    source: root.Name?.value ?? root.name ?? null,
+    blocks: blocks.map(b => {
+      // strip debug props
+      const out = { name: b.name, x: b.x, y: b.y, z: b.z };
+      return out;
+    })
+  };
+}
+
+/* ===== Download helper ===== */
+function downloadFile(text, name) {
+  const blob = new Blob([text], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(a.href);
+}
+</script>
+</body>
+</html>
+
